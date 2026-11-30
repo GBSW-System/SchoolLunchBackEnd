@@ -1,0 +1,32 @@
+server:
+  port: ${SERVER_PORT:8081}
+
+slbe:
+  service-code: ${SLBE_SERVICE_CODE:slbe}
+
+spring:
+  config:
+    import: "optional:file:./.env[.properties]"
+  application:
+    name: SLBE
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:}
+    username: ${SPRING_DATASOURCE_USERNAME:}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  docker:
+    compose:
+      enabled: ${SPRING_DOCKER_COMPOSE_ENABLED:true}
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:db/migrations/query1.sql
+  mvc:
+    problemdetails:
+      enabled: true
+
+neis:
+  base-url: ${NEIS_BASE_URL:https://open.neis.go.kr}
+  api-key: ${NEIS_TOKEN:${NEIS_API_KEY:}}
+  connect-timeout: ${NEIS_CONNECT_TIMEOUT:3s}
+  read-timeout: ${NEIS_READ_TIMEOUT:8s}
+  page-size: ${NEIS_PAGE_SIZE:100}
