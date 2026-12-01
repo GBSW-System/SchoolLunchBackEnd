@@ -34,4 +34,4 @@ neis:
 
 sbe:
   core:
-    allow-loopback-http: ${SBE_ALLOW_LOOPBACK_HTTP:false}
+    allow-loopback-http: ${SBE_ALLOW_LOOPBACK_HTTP:true}
