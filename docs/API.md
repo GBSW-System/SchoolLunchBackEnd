@@ -36,8 +36,9 @@ SLBE는 학교를 등록하고 날짜별 급식을 조회하는 SBE 서브 백�
 | `POST /schools` | 위임 토큰 `meals.manage` | 학교를 이름 또는 나이스 코드로 등록 | `200 School` |
 | `GET /schools/{schoolId}/meals?date=` | 없음(공개) | 등록된 학교의 하루 식단 조회 | `200 List<Meal>` |
 | `GET /` (`/index.html`) | 없음(공개) | 급식 조회·학교 등록 웹 화면 (`http://127.0.0.1:8081/api/slbe/`) | `200 text/html` |
+| `GET /v3/api-docs` | `X-SBE-Docs-Token` | 코어 운영 문서에 표시할 OpenAPI 명세 수집 | `200 application/json` |
 
-위 경로 외의 요청은 모두 `403`으로 거부됩니다. 웹 화면은 SLBE가 직접 제공하므로 같은 출처로 API를 호출하며 별도 CORS 설정이 필요 없습니다.
+위 경로 외의 요청은 모두 `403`으로 거부됩니다. 웹 화면은 SLBE가 직접 제공하므로 같은 출처로 API를 호출하며 별도 CORS 설정이 필요 없습니다. [코어 OpenAPI 연동 설정](../README.md#코어에서-openapi-보기)
 
 <a id="auth"></a>
 
@@ -62,7 +63,7 @@ curl -fsS -X POST http://127.0.0.1:8080/api/sbe/me/delegations \
 
 - 위임 토큰은 최대 5분 동안 유효하며 원래 사용자 세션이 먼저 끝나면 함께 만료됩니다.
 - 토큰 형식은 `sbe_dlg_` 뒤에 43자(영문·숫자·`-`·`_`)입니다. 형식이 다르면 코어를 호출하지 않고 `401`을 반환합니다.
-- SLBE는 요청마다 코어에 사용자·서비스·scope·현재 권한을 다시 확인합니다. SLBE의 서비스 계정에는 `meals.manage` scope가 부여되어 있어야 합니다. ([서비스 등록·계정 발급](../../SBackEnd/docs/HowToContain.md))
+- SLBE는 요청마다 코어에 사용자·서비스·scope·현재 권한을 다시 확인합니다. SLBE의 서비스 계정에는 `meals.manage` scope가 부여되어 있어야 합니다. [서비스 등록·계정 발급](../README.md#코어에-연결하기)
 - SLBE의 `.env`에는 `SBE_API_URL`, `SBE_SERVICE_ID`, `SBE_SERVICE_TOKEN`이 설정되어 있어야 합니다.
 
 <a id="register"></a>
