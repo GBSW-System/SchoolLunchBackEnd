@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLBE 급식</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2430; --muted:#667085; --line:#e4e7ec; --accent:#2563eb; --accent-text:#fff; --warn:#b42318; --ok:#067647; --chip:#eef2ff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151a; --card:#1b2028; --text:#e8ebf0; --muted:#98a2b3; --line:#2c333d; --accent:#6ea0ff; --accent-text:#0b1220; --warn:#ff8a80; --ok:#5ed39a; --chip:#27304a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:1.05rem; margin:0 0 12px; }
+  label { display:block; font-size:.85rem; color:var(--muted); margin:10px 0 4px; }
+  input { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit; }
+  input:focus-visible, button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+  .row > div { flex:1 1 140px; }
+  button { padding:9px 14px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--text); font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); color:var(--accent-text); border-color:var(--accent); }
+  button:disabled { opacity:.55; cursor:default; }
+  .msg { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--bg); border:1px solid var(--line); white-space:pre-wrap; }
+  .msg.err { color:var(--warn); } .msg.ok { color:var(--ok); }
+  .cands { list-style:none; margin:8px 0 0; padding:0; display:grid; gap:8px; }
+  .cands li { display:flex; gap:8px; justify-content:space-between; align-items:center; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .small { font-size:.85rem; color:var(--muted); }
+  .meal { border:1px solid var(--line); border-radius:10px; padding:12px; margin-top:12px; }
+  .meal h3 { margin:0 0 6px; font-size:1rem; display:flex; justify-content:space-between; gap:8px; }
+  .meal ul { margin:0; padding:0; list-style:none; }
+  .meal li { padding:3px 0; }
+  .chip { display:inline-block; background:var(--chip); border-radius:999px; padding:0 7px; margin-left:4px; font-size:.75rem; color:var(--muted); }
+  .nav { display:flex; gap:8px; margin-top:12px; }
+  details { margin-top:12px; } summary { cursor:pointer; color:var(--muted); font-size:.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SLBE 급식</h1>
+  <p class="sub">학교를 등록하고 날짜별 급식을 조회합니다.</p>
+
+  <section aria-labelledby="meals-title">
+    <h2 id="meals-title">급식 조회</h2>
+    <form id="meals-form">
+      <div class="row">
+        <div><label for="school-id">학교 ID</label><input id="school-id" type="number" min="1" required inputmode="numeric"></div>
+        <div><label for="date">날짜</label><input id="date" type="date" required></div>
+        <button class="primary" type="submit">조회</button>
+      </div>
+    </form>
+    <div class="nav">
+      <button type="button" id="prev">◀ 전날</button>
+      <button type="button" id="today">오늘</button>
+      <button type="button" id="next">다음날 ▶</button>
+    </div>
+    <div id="meals-out" aria-live="polite"></div>
+    <details>
+      <summary>알레르기 번호 안내</summary>
+      <p class="small">1 난류 · 2 우유 · 3 메밀 · 4 땅콩 · 5 대두 · 6 밀 · 7 고등어 · 8 게 · 9 새우 · 10 돼지고기 · 11 복숭아 · 12 토마토 · 13 아황산류 · 14 호두 · 15 닭고기 · 16 쇠고기 · 17 오징어 · 18 조개류</p>
+    </details>
+  </section>
+
+  <section aria-labelledby="reg-title">
+    <h2 id="reg-title">학교 등록</h2>
+    <p class="small">코어에서 발급받은 <code>meals.manage</code> 위임 토큰이 필요합니다. 토큰은 저장하지 않고 이 페이지가 열려 있는 동안에만 사용합니다.</p>
+    <form id="reg-form" autocomplete="off">
+      <label for="token">위임 토큰</label>
+      <input id="token" type="password" placeholder="sbe_dlg_…" required spellcheck="false">
+      <label for="name">학교 이름</label>
+      <input id="name" type="text" placeholder="예: 수원고등학교">
+      <div class="row">
+        <div><label for="office">교육청 코드 (선택)</label><input id="office" type="text" spellcheck="false"></div>
+        <div><label for="code">학교 코드 (선택)</label><input id="code" type="text" spellcheck="false"></div>
+      </div>
+      <p class="row"><button class="primary" type="submit">등록</button></p>
+    </form>
+    <div id="reg-out" aria-live="polite"></div>
+  </section>
+</main>
+
+<script>
+  // 이 페이지는 SLBE가 직접 제공하므로 같은 출처로 API를 호출한다.
+  const BASE = '/api/slbe';
+  const $ = id => document.getElementById(id);
+
+  const pad = n => String(n).padStart(2, '0');
+  function seoulToday() {
+    const p = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul' }).format(new Date());
+    return p; // YYYY-MM-DD
+  }
+  function shift(dateStr, days) {
+    const d = new Date(dateStr + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate());
+  }
+  function store(key, value) { try { value == null ? localStorage.removeItem(key) : localStorage.setItem(key, value); } catch (e) {} }
+  function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+
+  function message(target, text, kind) {
+    target.replaceChildren();
+    const box = document.createElement('div');
+    box.className = 'msg' + (kind ? ' ' + kind : '');
+    box.textContent = text;
+    target.append(box);
+    return box;
+  }
+
+  // 오류 본문(ProblemDetail)의 detail을 읽어 사용자에게 보여 줄 문장으로 바꾼다.
+  async function failure(res) {
+    let body = null;
+    try { body = await res.json(); } catch (e) {}
+    return { status: res.status, detail: (body && body.detail) || res.statusText || '요청에 실패했습니다.', body };
+  }
+
+  function renderMeals(meals) {
+    const out = $('meals-out');
+    out.replaceChildren();
+    if (!meals.length) { message(out, '이 날짜에 게시된 급식이 없습니다.'); return; }
+    const names = { BREAKFAST: '조식', LUNCH: '중식', DINNER: '석식' };
+    for (const meal of meals) {
+      const card = document.createElement('div');
+      card.className = 'meal';
+      const h = document.createElement('h3');
+      const t = document.createElement('span');
+      t.textContent = names[meal.mealType] || meal.mealType;
+      const k = document.createElement('span');
+      k.className = 'small';
+      k.textContent = meal.caloriesKcal == null ? '' : meal.caloriesKcal + ' kcal';
+      h.append(t, k);
+      const ul = document.createElement('ul');
+      for (const item of meal.items) {
+        const li = document.createElement('li');
+        li.append(item.name);
+        if (item.allergenCodes.length) {
+          const chip = document.createElement('span');
+          chip.className = 'chip';
+          chip.textContent = item.allergenCodes.join(',');
+          chip.title = '알레르기 번호';
+          li.append(chip);
+        }
+        ul.append(li);
+      }
+      card.append(h, ul);
+      out.append(card);
+    }
+  }
+
+  async function loadMeals() {
+    const out = $('meals-out');
+    const id = $('school-id').value, date = $('date').value;
+    if (!id || !date) return;
+    store('slbe.schoolId', id);
+    message(out, '조회 중…');
+    try {
+      const res = await fetch(BASE + '/schools/' + encodeURIComponent(id) + '/meals?date=' + encodeURIComponent(date));
+      if (!res.ok) { const f = await failure(res); message(out, f.detail + ' (' + f.status + ')', 'err'); return; }
+      renderMeals(await res.json());
+    } catch (e) { message(out, '서버에 연결할 수 없습니다.', 'err'); }
+  }
+
+  async function register(payload) {
+    const out = $('reg-out'), button = $('reg-form').querySelector('button[type=submit]');
+    button.disabled = true;
+    message(out, '등록 중…');
+    try {
+      const res = await fetch(BASE + '/schools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + $('token').value.trim() },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        const school = await res.json();
+        message(out, '등록됨: ' + school.name + ' (학교 ID ' + school.id + ')\n' + school.location, 'ok');
+        $('school-id').value = school.id;
+        store('slbe.schoolId', String(school.id));
+        return;
+      }
+      const f = await failure(res);
+      const box = message(out, f.detail + ' (' + f.status + ')', 'err');
+      if (f.status === 409 && f.body && Array.isArray(f.body.candidates)) {
+        const list = document.createElement('ul');
+        list.className = 'cands';
+        for (const c of f.body.candidates) {
+          const li = document.createElement('li');
+          const text = document.createElement('span');
+          text.textContent = c.name + ' — ' + c.location;
+          const pick = document.createElement('button');
+          pick.type = 'button';
+          pick.textContent = '이 학교로 등록';
+          pick.addEventListener('click', () => register({ educationOfficeCode: c.educationOfficeCode, schoolCode: c.schoolCode }));
+          li.append(text, pick);
+          list.append(li);
+        }
+        box.after(list);
+      }
+    } catch (e) { message(out, '서버에 연결할 수 없습니다.', 'err'); }
+    finally { button.disabled = false; }
+  }
+
+  $('meals-form').addEventListener('submit', e => { e.preventDefault(); loadMeals(); });
+  $('reg-form').addEventListener('submit', e => {
+    e.preventDefault();
+    const payload = {};
+    for (const [key, id] of [['name', 'name'], ['educationOfficeCode', 'office'], ['schoolCode', 'code']]) {
+      const v = $(id).value.trim();
+      if (v) payload[key] = v;
+    }
+    register(payload);
+  });
+  const go = days => { $('date').value = shift($('date').value || seoulToday(), days); loadMeals(); };
+  $('prev').addEventListener('click', () => go(-1));
+  $('next').addEventListener('click', () => go(1));
+  $('today').addEventListener('click', () => { $('date').value = seoulToday(); loadMeals(); });
+
+  $('date').value = seoulToday();
+  const saved = load('slbe.schoolId');
+  if (saved) { $('school-id').value = saved; loadMeals(); }
+</script>
+</body>
+</html>

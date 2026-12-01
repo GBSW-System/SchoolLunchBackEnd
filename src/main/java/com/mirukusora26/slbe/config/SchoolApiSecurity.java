@@ -25,13 +25,16 @@ class SchoolApiSecurity {
         // 보안 경로는 컨텍스트 경로(/api/slbe)를 제외한 애플리케이션 내부 경로를 기준으로 비교한다.
         var registration = pathPattern(HttpMethod.POST, "/schools");
         var dailyMeals = pathPattern(HttpMethod.GET, "/schools/{schoolId}/meals");
+        // 급식 조회와 학교 등록을 한 화면에서 쓰는 정적 페이지(static/index.html)는 같은 출처로 제공한다.
+        var page = pathPattern(HttpMethod.GET, "/");
+        var pageFile = pathPattern(HttpMethod.GET, "/index.html");
 
         // 등록은 Authorization 헤더의 위임 토큰을 사용하므로 이 POST 경로만 CSRF 토큰 검사를 생략한다.
         return http
                 .csrf(csrf -> csrf.ignoringRequestMatchers(registration))
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                        .requestMatchers(registration, dailyMeals).permitAll()
+                        .requestMatchers(registration, dailyMeals, page, pageFile).permitAll()
                         .anyRequest().denyAll())
                 .build();
     }
