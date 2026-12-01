@@ -14,17 +14,21 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
+import com.mirukusora26.slbe.IsolatedDatabaseTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.times;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** 실제 PostgreSQL에서 급식을 저장하고, 재조회할 때 나이스 호출을 생략하는지 확인한다. */
-@SpringBootTest
+@IsolatedDatabaseTest
 class MealCacheIntegrationTests {
     /** 실행마다 새 학교 코드를 사용해 이번 테스트가 만든 데이터만 식별한다. */
     private final SchoolInfo fixture = new SchoolInfo(
@@ -45,6 +49,8 @@ class MealCacheIntegrationTests {
                     SELECT id FROM schools WHERE education_office_code = ? AND school_code = ?
                 )
                 """, fixture.educationOfficeCode(), fixture.schoolCode());
+        jdbc.update("DELETE FROM school_change_audit WHERE school_id IN (SELECT id FROM schools WHERE education_office_code = ? AND school_code = ?)",
+                fixture.educationOfficeCode(), fixture.schoolCode());
         jdbc.update("DELETE FROM schools WHERE education_office_code = ? AND school_code = ?",
                 fixture.educationOfficeCode(), fixture.schoolCode());
     }
@@ -67,10 +73,14 @@ class MealCacheIntegrationTests {
                 .thenThrow(new AssertionError("저장된 급식을 조회할 때 나이스를 호출했습니다."));
 
         // 이름으로 등록한 뒤 같은 학교를 코드로 등록해도 기존 학교 ID가 유지되어야 한다.
-        School school = service.register(fixture.name(), fixture.educationOfficeCode(), null);
-        assertThat(service.register(null, fixture.educationOfficeCode(), fixture.schoolCode())).isEqualTo(school);
+        School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
+        assertThat(service.register(48L, null, fixture.educationOfficeCode(), fixture.schoolCode())).isEqualTo(school);
         assertThat(service.getMeals(school.id(), date)).isEmpty();
 
+        assertThat(service.getMeals(school.id(), date)).isEmpty();
+        verify(neis, times(1)).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
+        jdbc.update("UPDATE meal_fetch_state SET expires_at = clock_timestamp() WHERE school_id = ? AND meal_date = ?",
+                school.id(), date);
         var expected = new Meal("LUNCH", calories, items);
         assertThat(service.getMeals(school.id(), date)).containsExactly(expected);
         assertThat(service.getMeals(school.id(), date)).containsExactly(expected);
@@ -83,5 +93,64 @@ class MealCacheIntegrationTests {
         assertThat(jdbc.queryForObject("""
                 SELECT source_data->>'MMEAL_SC_CODE' FROM meals WHERE school_id = ? AND meal_date = ?
                 """, String.class, school.id(), date)).isEqualTo("2");
+    }
+
+    @Test
+    void recordsOnlyCommittedSchoolChangesWithTheDelegatedActor() {
+        when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
+        School school = service.register(11L, fixture.name(), fixture.educationOfficeCode(), null);
+        service.register(22L, fixture.name(), fixture.educationOfficeCode(), null);
+        var updated = new SchoolInfo("새 이름", "새 주소", fixture.educationOfficeCode(), fixture.schoolCode());
+        when(neis.findSchools(updated.name(), updated.educationOfficeCode(), updated.schoolCode())).thenReturn(List.of(updated));
+        assertThat(service.register(33L, updated.name(), updated.educationOfficeCode(), updated.schoolCode()).id())
+                .isEqualTo(school.id());
+        assertThat(jdbc.queryForList("SELECT action || ':' || actor_user_id FROM school_change_audit WHERE school_id = ? ORDER BY id", String.class, school.id()))
+                .containsExactly("REGISTER:11", "UPDATE:33");
+    }
+
+    @Test
+    void concurrentRequestsShareTheFetchWithoutAnOpenDatabaseTransaction() throws Exception {
+        LocalDate date = LocalDate.now().plusDays(5);
+        when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
+        School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
+        var entered = new CountDownLatch(1);
+        var complete = new CountDownLatch(1);
+        when(neis.fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date)).thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            entered.countDown();
+            assertThat(complete.await(5, TimeUnit.SECONDS)).isTrue();
+            return List.of();
+        });
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> service.getMeals(school.id(), date));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var second = executor.submit(() -> service.getMeals(school.id(), date));
+                assertThat(jdbc.queryForObject("SELECT 1", Integer.class)).isOne();
+                complete.countDown();
+                assertThat(first.get(5, TimeUnit.SECONDS)).isEmpty();
+                assertThat(second.get(5, TimeUnit.SECONDS)).isEmpty();
+            } finally {
+                complete.countDown();
+            }
+        }
+        verify(neis).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
+    }
+
+    @Test
+    void refreshesFutureMenusAndAllergensWhenTheCachedDayExpires() {
+        LocalDate date = LocalDate.now().plusDays(7);
+        when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
+        School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
+        var first = new MealItem("가", List.of(1));
+        var second = new MealItem("나", List.of(2));
+        when(neis.fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date))
+                .thenReturn(List.of(new FetchedMeal("LUNCH", null, List.of(first), "{}")))
+                .thenReturn(List.of(new FetchedMeal("LUNCH", null, List.of(second), "{}")));
+        assertThat(service.getMeals(school.id(), date).getFirst().items()).containsExactly(first);
+        assertThat(service.getMeals(school.id(), date).getFirst().items()).containsExactly(first);
+        jdbc.update("UPDATE meal_fetch_state SET expires_at = clock_timestamp() WHERE school_id = ? AND meal_date = ?", school.id(), date);
+        assertThat(service.getMeals(school.id(), date).getFirst().items()).containsExactly(second);
+        verify(neis, times(2)).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
     }
 }

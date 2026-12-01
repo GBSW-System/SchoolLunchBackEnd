@@ -3,6 +3,7 @@ package com.mirukusora26.slbe.web;
 import com.mirukusora26.sbe.starter.CoreDelegationClient;
 import com.mirukusora26.slbe.meal.MealService;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -25,7 +26,7 @@ class SchoolMealAuthorizationTests {
         var core = mock(CoreDelegationClient.class);
         var meals = mock(MealService.class);
         // 코어 응답을 대역으로 재현해 컨트롤러의 권한 검사 순서만 확인한다.
-        var mvc = MockMvcBuilders.standaloneSetup(new SchoolMealController(meals, core)).build();
+        var mvc = MockMvcBuilders.standaloneSetup(new SchoolMealController(meals, core, JsonMapper.builder().build())).build();
         var registration = post("/api/slbe/schools").contextPath("/api/slbe")
                 .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"테스트 학교\"}");
         when(core.requireUser(null, "meals.manage")).thenThrow(new ResponseStatusException(HttpStatus.UNAUTHORIZED));
@@ -38,6 +39,18 @@ class SchoolMealAuthorizationTests {
         mvc.perform(registration).andExpect(status().isForbidden());
         verifyNoInteractions(meals);
         mvc.perform(registration).andExpect(status().isOk());
-        verify(meals).register("테스트 학교", null, null);
+        verify(meals).register(42L, "테스트 학교", null, null);
+    }
+
+    @Test
+    void validDelegationAppliesAnActualBodyLimit() throws Exception {
+        var core = mock(CoreDelegationClient.class);
+        var meals = mock(MealService.class);
+        var mvc = MockMvcBuilders.standaloneSetup(new SchoolMealController(meals, core, JsonMapper.builder().build())).build();
+        when(core.requireUser("Bearer delegated", "meals.manage")).thenReturn(42L);
+        mvc.perform(post("/schools").header(HttpHeaders.AUTHORIZATION, "Bearer delegated")
+                .contentType(MediaType.APPLICATION_JSON).content(" ".repeat(16 * 1024) + "{}"))
+                .andExpect(status().is(413));
+        verifyNoInteractions(meals);
     }
 }

@@ -14,7 +14,10 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import tools.jackson.databind.ObjectMapper;
+import com.mirukusora26.sbe.starter.DelegatedJson;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -31,6 +34,7 @@ public class SchoolMealController {
     private final MealService meals;
     /** 등록 요청에 담긴 위임 토큰으로 코어의 급식 관리 권한을 확인한다. */
     private final CoreDelegationClient core;
+    private final ObjectMapper mapper;
 
     /**
      * 컨트롤러가 사용할 급식 서비스와 위임 토큰 검증 클라이언트를 받는다.
@@ -38,9 +42,10 @@ public class SchoolMealController {
      * @param meals 학교 등록과 식단 조회를 처리할 서비스
      * @param core 코어에 사용자 권한 확인을 요청할 클라이언트
      */
-    public SchoolMealController(MealService meals, CoreDelegationClient core) {
+    public SchoolMealController(MealService meals, CoreDelegationClient core, ObjectMapper mapper) {
         this.meals = meals;
         this.core = core;
+        this.mapper = mapper;
     }
 
     /**
@@ -57,16 +62,17 @@ public class SchoolMealController {
      * 급식 관리 권한을 확인한 뒤 학교를 등록하고, 재등록 요청에는 기존 학교 ID를 반환한다.
      *
      * @param authorization 위임 토큰을 담은 HTTP Authorization 헤더. 헤더가 없으면 권한 확인 단계에서 거절된다.
-     * @param request 등록할 학교의 이름 또는 나이스 코드 쌍
+     * @param http 권한 확인 후 등록할 학교 이름 또는 나이스 코드 쌍을 읽을 요청
      * @return 학교 ID, 이름, 주소, 나이스 코드가 담긴 등록 결과
      */
-    @PostMapping(consumes = "application/json")
+    @PostMapping(consumes = {"application/json", "application/*+json"})
     public School register(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
-            @RequestBody Registration request) {
+            HttpServletRequest http) throws IOException {
         // 학교 데이터가 바뀌기 전에 이 엔드포인트에 지정된 급식 관리 범위를 확인한다.
-        core.requireUser(authorization, "meals.manage");
-        return meals.register(request.name(), request.educationOfficeCode(), request.schoolCode());
+        long actor = core.requireUser(authorization, "meals.manage");
+        Registration request = DelegatedJson.read(mapper, http.getInputStream(), Registration.class);
+        return meals.register(actor, request.name(), request.educationOfficeCode(), request.schoolCode());
     }
 
     /**

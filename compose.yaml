@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: ${SLBE_POSTGRES_IMAGE:-postgres:latest}
+    build: ../SBackEnd/docker/postgres
     labels:
       org.springframework.boot.service-connection: postgres
     environment:
@@ -8,4 +8,4 @@ services:
       POSTGRES_USER: ${SLBE_DB_USER:-myuser}
       POSTGRES_PASSWORD: ${SLBE_DB_PASSWORD:?Set SLBE_DB_PASSWORD in .env}
     ports:
-      - "${SLBE_POSTGRES_PORT_MAPPING:-5432}"
+      - "127.0.0.1:${SLBE_POSTGRES_HOST_PORT:-}:5432"

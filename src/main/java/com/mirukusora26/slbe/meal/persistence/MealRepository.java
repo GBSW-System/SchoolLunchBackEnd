@@ -16,6 +16,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Repository;
@@ -63,18 +65,32 @@ public class MealRepository {
     /**
      * 학교를 등록한다. 같은 나이스 코드 쌍이 있으면 기존 ID를 유지하면서 이름과 주소를 갱신한다.
      *
+     * @param actor 위임 검사를 통과한 사용자 ID
      * @param info 나이스 조회로 확인한 학교 정보
      * @return 등록 또는 갱신 직후 DB의 학교 정보
      */
-    public School saveSchool(SchoolInfo info) {
-        return jdbc.queryForObject("""
-                INSERT INTO schools (name, location, education_office_code, school_code)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (education_office_code, school_code)
-                DO UPDATE SET name = excluded.name, location = excluded.location
-                RETURNING %s
-                """.formatted(SCHOOL_COLUMNS),
-                MealRepository::mapSchool, info.name(), info.location(), info.educationOfficeCode(), info.schoolCode());
+    @Transactional
+    public School saveSchool(long actor, SchoolInfo info) {
+        var inserted = jdbc.query("""
+                INSERT INTO schools (name, location, education_office_code, school_code) VALUES (?, ?, ?, ?)
+                ON CONFLICT (education_office_code, school_code) DO NOTHING RETURNING %s
+                """.formatted(SCHOOL_COLUMNS), MealRepository::mapSchool,
+                info.name(), info.location(), info.educationOfficeCode(), info.schoolCode());
+        String action = "REGISTER";
+        if (inserted.isEmpty()) {
+            action = "UPDATE";
+            inserted = jdbc.query("""
+                    UPDATE schools SET name = ?, location = ?
+                    WHERE education_office_code = ? AND school_code = ?
+                        AND (name, location) IS DISTINCT FROM (?, ?) RETURNING %s
+                    """.formatted(SCHOOL_COLUMNS), MealRepository::mapSchool, info.name(), info.location(),
+                    info.educationOfficeCode(), info.schoolCode(), info.name(), info.location());
+            if (inserted.isEmpty()) return schoolByCodes(info.educationOfficeCode(), info.schoolCode()).orElseThrow();
+        }
+        School school = inserted.getFirst();
+        jdbc.update("INSERT INTO school_change_audit (school_id, actor_user_id, action) VALUES (?, ?, ?)",
+                school.id(), actor, action);
+        return school;
     }
 
     /**
@@ -90,16 +106,48 @@ public class MealRepository {
                 row.getString("education_office_code"), row.getString("school_code"));
     }
 
-    /**
-     * 같은 학교·날짜를 수집하는 다른 트랜잭션이 끝날 때까지 기다린 뒤 잠금을 얻는다.
-     * 잠금은 호출한 트랜잭션이 커밋되거나 롤백될 때 PostgreSQL이 해제한다.
-     *
-     * @param schoolId SLBE 내부 학교 ID
-     * @param date 수집할 급식 날짜
-     */
-    public void lockMealDate(long schoolId, LocalDate date) {
-        jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", row -> {},
-                "slbe:meals:" + schoolId + ":" + date);
+    /** 최근 게시 여부를 확인한 날짜는 만료 전까지 저장된 결과를 사용한다. */
+    public boolean isFresh(long schoolId, LocalDate date) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM meal_fetch_state WHERE school_id = ? AND meal_date = ?
+                        AND owner IS NULL AND expires_at > clock_timestamp())
+                """, Boolean.class, schoolId, date));
+    }
+
+    /** 다른 인스턴스와 수집권을 조정하되 원격 응답을 기다리는 동안에는 DB 잠금을 보유하지 않는다. */
+    @Transactional
+    public boolean claimFetch(long schoolId, LocalDate date, UUID owner) {
+        jdbc.update("""
+                DELETE FROM meal_fetch_state WHERE (school_id, meal_date) IN (
+                    SELECT school_id, meal_date FROM meal_fetch_state WHERE expires_at <= clock_timestamp()
+                    ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)
+                """);
+        return jdbc.update("""
+                INSERT INTO meal_fetch_state (school_id, meal_date, owner, expires_at)
+                    VALUES (?, ?, ?, clock_timestamp() + interval '30 seconds')
+                ON CONFLICT (school_id, meal_date) DO UPDATE
+                    SET owner = excluded.owner, expires_at = excluded.expires_at
+                    WHERE meal_fetch_state.expires_at <= clock_timestamp()
+                """, schoolId, date, owner) == 1;
+    }
+
+    public void releaseFetch(long schoolId, LocalDate date, UUID owner) {
+        jdbc.update("DELETE FROM meal_fetch_state WHERE school_id = ? AND meal_date = ? AND owner = ?", schoolId, date, owner);
+    }
+
+    /** 수집 소유자를 다시 확인하고 하루치 식단 또는 2분간의 미게시 표시를 원자적으로 저장한다. */
+    @Transactional
+    public boolean finishFetch(long schoolId, LocalDate date, UUID owner, List<FetchedMeal> fetched) {
+        int owned = jdbc.update("""
+                UPDATE meal_fetch_state SET owner = NULL, expires_at = clock_timestamp()
+                    + CASE WHEN ? THEN interval '2 minutes' ELSE interval '15 minutes' END
+                WHERE school_id = ? AND meal_date = ? AND owner = ? AND expires_at > clock_timestamp()
+                """, fetched.isEmpty(), schoolId, date, owner);
+        if (owned == 0) return false;
+        // 한 날짜의 식단과 알레르기 목록을 같은 트랜잭션에서 교체한다.
+        jdbc.update("DELETE FROM meals WHERE school_id = ? AND meal_date = ?", schoolId, date);
+        for (FetchedMeal meal : fetched) saveMeal(schoolId, date, meal);
+        return true;
     }
 
     /**
@@ -151,7 +199,7 @@ public class MealRepository {
      * @param date 급식을 제공하는 날짜
      * @param meal 나이스에서 수집한 끼니 한 건과 원래 순서의 메뉴 목록
      */
-    public void saveMeal(long schoolId, LocalDate date, FetchedMeal meal) {
+    private void saveMeal(long schoolId, LocalDate date, FetchedMeal meal) {
         long mealId = jdbc.queryForObject("""
                 INSERT INTO meals (school_id, meal_date, meal_type, calories_kcal, source_data)
                 VALUES (?, ?, ?, ?, CAST(? AS jsonb)) RETURNING id

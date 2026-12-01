@@ -1,22 +1,24 @@
 # SLBE
 
-학교를 등록하고 날짜별 급식을 조회하는 Spring Boot API입니다. 처음 조회한 식단은 나이스에서 받아 PostgreSQL에 저장하고, 같은 학교·날짜를 다시 조회하면 저장된 식단을 반환합니다.
+학교를 등록하고 날짜별 급식을 조회하는 Spring Boot API입니다. 처음 조회한 식단은 나이스에서 받아 PostgreSQL에 저장하고, 미게시 날짜는 2분 후 다시 확인합니다. 오늘과 미래의 식단은 15분이 지나면 메뉴와 알레르기 정보를 함께 갱신합니다.
 
 ## 로컬 실행
 
 JDK 25와 Docker가 필요합니다. 공용 스타터가 `../SBackEnd/sbe-spring-boot-starter`에 있는 상태에서 SLBE 폴더를 기준으로 실행합니다.
 
-1. `.env`가 없으면 `cp .env.example .env`로 만들고, `SLBE_DB_PASSWORD`와 나이스 인증키 `NEIS_TOKEN`을 설정합니다.
-2. 학교 등록을 사용하려면 SBE 코어를 실행하고 `.env`에 `SBE_API_URL`, `SBE_SERVICE_ID`, `SBE_SERVICE_TOKEN`을 설정합니다.
-3. Docker를 켜고 `./gradlew bootRun`을 실행합니다. 기본 설정에서는 PostgreSQL 컨테이너가 시작되고 급식 테이블이 자동으로 생성됩니다.
+1. `.env`가 없으면 `(umask 077; cp -n .env.example .env)`로 만듭니다. 기존 파일도 소유자를 확인하고 `chmod 600 .env`를 적용한 뒤, `SLBE_DB_PASSWORD`와 나이스 인증키 `NEIS_TOKEN`을 설정합니다.
+2. 같은 컴퓨터의 로컬 코어에는 `SBE_ALLOW_LOOPBACK_HTTP=true`로 연결합니다. 배포 시에는 HTTPS 주소를 사용하고 이 설정을 해제합니다. 학교 등록을 사용하려면 SBE 코어를 실행하고 `.env`에 `SBE_API_URL`, `SBE_SERVICE_ID`, `SBE_SERVICE_TOKEN`을 설정합니다.
+3. 기존 DB가 예시 암호로 초기화된 경우 해당 PostgreSQL 역할에서 `\password`를 실행하고 변경한 값을 `.env`에 반영합니다. 고정 DB 포트가 필요하면 `SLBE_POSTGRES_HOST_PORT`에 호스트 포트 번호를 넣습니다.
+4. 이전 설치가 `postgres:latest`를 사용했다면 기존 DB에서 `SHOW server_version;`으로 메이저 버전을 확인합니다. 공통 이미지의 메이저 버전은 18입니다. 다른 버전의 데이터는 원본 볼륨을 보관하고 새 18 볼륨으로 백업을 복원합니다.
+5. Docker를 켜고 `./gradlew bootRun`을 실행합니다. 기본 설정에서는 PostgreSQL 컨테이너가 시작되고 급식 테이블이 자동으로 생성됩니다.
 
 ## API 사용 예시
 
 **학교 등록** — `DELEGATION_TOKEN`에는 `meals.manage` 권한이 있는 사용자 위임 토큰을 넣습니다.
 
 ```sh
-curl -X POST 'http://localhost:8081/api/slbe/schools' \
-  -H "Authorization: Bearer $DELEGATION_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$DELEGATION_TOKEN" | curl -X POST 'http://localhost:8081/api/slbe/schools' \
+  -H @- \
   -H 'Content-Type: application/json' \
   -d '{"name":"수원고등학교"}'
 ```

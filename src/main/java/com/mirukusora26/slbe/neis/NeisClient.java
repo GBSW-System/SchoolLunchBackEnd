@@ -4,10 +4,18 @@ import com.mirukusora26.slbe.meal.model.MealItem;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import jakarta.annotation.PreDestroy;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.util.HtmlUtils;
 import tools.jackson.core.JacksonException;
@@ -39,7 +47,14 @@ public class NeisClient {
             "\\(\\s*([0-9]{1,2}(?:\\s*[.,]\\s*[0-9]{1,2})*)\\s*[.,]?\\s*\\)(?=\\s*(?:$|\\())");
     private static final Pattern CALORIES = Pattern.compile("(?i)([0-9]+(?:\\.[0-9]+)?)\\s*(?:kcal)?");
 
-    private final RestClient client;
+    private static final int PAGE_BYTES = 512 * 1024;
+    private static final int TOTAL_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_PAGES = 16;
+    private final HttpClient client;
+    private final URI base;
+    private final Duration readTimeout;
+    private final Semaphore calls = new Semaphore(4);
+    private final NeisRequestBudget budget;
     private final ObjectMapper mapper;
     private final String apiKey;
     // 설정한 페이지 크기는 인증키를 쓰는 요청에만 적용한다. 샘플 조회 건수는 나이스가 정한다.
@@ -48,31 +63,67 @@ public class NeisClient {
     /**
      * 나이스 접속 주소와 인증키로 클라이언트를 구성한다. 연결 대기와 응답 읽기에 각각 제한 시간을 둔다.
      *
-     * @param builder HTTP 클라이언트를 만드는 빌더
      * @param mapper 나이스 응답을 JSON으로 읽는 변환기
+     * @param budget 같은 인증키를 사용하는 인스턴스들의 공통 호출 예산
      * @param baseUrl 나이스 API 서버의 기본 주소
      * @param apiKey 나이스 인증키. 빈 문자열이면 샘플을 조회한다.
      * @param connectTimeout 서버에 연결할 때의 대기 시간. 최소 1밀리초
      * @param readTimeout 응답을 읽을 때의 대기 시간. 최소 1밀리초
      * @param pageSize 인증키로 조회할 때 페이지당 요청할 건수
+     * @param allowLocalHttp 루프백 IP를 사용하는 개발용 HTTP 허용 여부
      */
-    NeisClient(RestClient.Builder builder, ObjectMapper mapper,
+    NeisClient(ObjectMapper mapper, NeisRequestBudget budget,
                @Value("${neis.base-url}") String baseUrl,
                @Value("${neis.api-key}") String apiKey,
                @Value("${neis.connect-timeout}") Duration connectTimeout,
                @Value("${neis.read-timeout}") Duration readTimeout,
-               @Value("${neis.page-size}") int pageSize) {
+               @Value("${neis.page-size}") int pageSize,
+               @Value("${neis.allow-loopback-http:false}") boolean allowLocalHttp) {
         if (connectTimeout.compareTo(Duration.ofMillis(1)) < 0 || readTimeout.compareTo(Duration.ofMillis(1)) < 0) {
             throw new IllegalArgumentException("neis.connect-timeout과 neis.read-timeout은 1밀리초 이상이어야 합니다.");
         }
-        if (pageSize < 1) throw new IllegalArgumentException("neis.page-size는 1 이상이어야 합니다.");
-        var factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(connectTimeout);
-        factory.setReadTimeout(readTimeout);
-        this.client = builder.baseUrl(baseUrl).requestFactory(factory).build();
+        if (pageSize < 1 || pageSize > 1000) throw new IllegalArgumentException("neis.page-size는 1~1000이어야 합니다.");
+        this.base = validateBase(baseUrl, allowLocalHttp);
+        this.client = HttpClient.newBuilder().connectTimeout(connectTimeout)
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        this.readTimeout = readTimeout;
         this.mapper = mapper;
+        this.budget = budget;
         this.apiKey = apiKey.strip();
         this.pageSize = pageSize;
+    }
+
+    private static URI validateBase(String value, boolean allowLocalHttp) {
+        URI uri;
+        try {
+            uri = URI.create(value);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("잘못된 나이스 주소입니다.");
+        }
+        if (uri.getHost() != null && uri.getPort() != 0 && uri.getPort() <= 65535
+                && uri.getRawUserInfo() == null && uri.getRawQuery() == null
+                && uri.getRawFragment() == null && ("https".equalsIgnoreCase(uri.getScheme()) ||
+                ("http".equalsIgnoreCase(uri.getScheme()) && allowLocalHttp && loopback(uri.getHost())))) {
+            return uri;
+        }
+        throw new IllegalArgumentException("나이스 주소는 HTTPS여야 합니다.");
+    }
+
+    private static boolean loopback(String host) {
+        try {
+            return InetAddress.ofLiteral(host).isLoopbackAddress();
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    @PreDestroy
+    void close() {
+        client.shutdownNow();
+    }
+
+    private static ResponseStatusException busy() {
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "나이스 조회가 많습니다. 잠시 후 다시 조회하세요.");
     }
 
     /**
@@ -148,10 +199,30 @@ public class NeisClient {
      * @throws ResponseStatusException 응답 형식이 잘못됐거나 전체 결과를 확인할 수 없는 경우
      */
     private List<JsonNode> rows(String dataset, Map<String, String> filters) {
+        if (!calls.tryAcquire()) throw busy();
+        try {
+            return readPages(dataset, filters);
+        } finally {
+            calls.release();
+        }
+    }
+
+    private List<JsonNode> readPages(String dataset, Map<String, String> filters) {
+        int maxRows = dataset.equals("mealServiceDietInfo") ? 3 : 1000;
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        int remainingBytes = TOTAL_BYTES;
         var all = new ArrayList<JsonNode>();
         int total = -1;
-        for (int index = 1; ; index++) {
-            JsonNode response = request(dataset, filters, index);
+        for (int index = 1; index <= MAX_PAGES; index++) {
+            byte[] bytes = request(dataset, filters, index, deadline, Math.min(PAGE_BYTES, remainingBytes));
+            remainingBytes -= bytes.length;
+            JsonNode response;
+            try {
+                response = mapper.readTree(bytes);
+            } catch (JacksonException e) {
+                throw invalidResponse();
+            }
+            if (response == null || !response.isObject()) throw invalidResponse();
             if (response.has("RESULT")) {
                 // 첫 페이지의 INFO-200은 검색 결과가 없다는 뜻이다. 이후 페이지에서 오면 전체 건수와 맞지 않는다.
                 if (index == 1 && "INFO-200".equals(response.path("RESULT").path("CODE").stringValue(""))) return List.of();
@@ -168,6 +239,7 @@ public class NeisClient {
             }
             if (index > 1 && total != count.intValue()) throw invalidResponse();
             total = count.intValue();
+            if (total > maxRows || page.size() > total - all.size()) throw invalidResponse();
             all.addAll(page.values());
             if (all.size() == total) return all;
             if (all.size() > total || page.isEmpty()) throw invalidResponse();
@@ -177,6 +249,7 @@ public class NeisClient {
                         "나이스 샘플 조회 한도를 넘었습니다. 나이스 인증키를 설정하거나 학교 코드를 지정해 주세요.");
             }
         }
+        throw invalidResponse();
     }
 
     /**
@@ -187,20 +260,37 @@ public class NeisClient {
      * @param index 1부터 시작하는 페이지 번호
      * @return 해당 페이지의 나이스 응답 객체
      */
-    private JsonNode request(String dataset, Map<String, String> filters, int index) {
+    private byte[] request(String dataset, Map<String, String> filters, int index, long deadline, int byteLimit) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0 || byteLimit <= 0) throw invalidResponse();
+        var timeout = Duration.ofNanos(remaining);
+        if (readTimeout.compareTo(timeout) < 0) timeout = readTimeout;
+        var uri = UriComponentsBuilder.fromUri(base).pathSegment("hub", dataset).queryParam("Type", "json");
+        if (!apiKey.isEmpty()) uri.queryParam("KEY", "{key}").queryParam("pIndex", index).queryParam("pSize", pageSize);
+        filters.forEach((name, value) -> uri.queryParam(name, "{" + name + "}"));
+        var variables = new LinkedHashMap<>(filters);
+        variables.put("key", apiKey);
+        var request = HttpRequest.newBuilder(uri.encode().buildAndExpand(variables).toUri()).timeout(timeout).GET().build();
+        var ticket = budget.begin();
         try {
-            byte[] body = client.get().uri(uri -> {
-                uri.pathSegment("hub", dataset).queryParam("Type", "json");
-                if (!apiKey.isEmpty()) uri.queryParam("KEY", apiKey).queryParam("pIndex", index).queryParam("pSize", pageSize);
-                filters.forEach((key, value) -> uri.queryParam(key, "{" + key + "}"));
-                return uri.build(filters);
-            }).retrieve().body(byte[].class);
-            if (body == null || body.length == 0) throw invalidResponse();
-            JsonNode response = mapper.readTree(body);
-            if (response == null || !response.isObject()) throw invalidResponse();
-            return response;
-        } catch (RestClientException | JacksonException e) {
-            // 통신 오류에는 인증키가 담긴 요청 주소가 포함될 수 있어 호출자에게 공통 오류를 전달한다.
+            return fetchPage(request, timeout, byteLimit);
+        } finally {
+            budget.finish(ticket);
+        }
+    }
+
+    private byte[] fetchPage(HttpRequest request, Duration timeout, int byteLimit) {
+        var future = client.sendAsync(request, HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), byteLimit));
+        try {
+            var response = future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            if (response.statusCode() != 200 || response.body().length == 0) throw invalidResponse();
+            return response.body();
+        } catch (ExecutionException | TimeoutException e) {
+            future.cancel(true);
+            throw invalidResponse();
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
             throw invalidResponse();
         }
     }

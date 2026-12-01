@@ -7,7 +7,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
-import org.springframework.web.client.RestClient;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -36,6 +35,8 @@ class NeisClientTests {
             """;
 
     private HttpServer server;
+    private final List<NeisClient> clients = new ArrayList<>();
+    private final NeisRequestBudget budget = org.mockito.Mockito.mock(NeisRequestBudget.class);
     private final ConcurrentLinkedQueue<String> responses = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<URI> requests = new ConcurrentLinkedQueue<>();
 
@@ -54,7 +55,7 @@ class NeisClientTests {
             byte[] body = json.getBytes(StandardCharsets.UTF_8);
             try (exchange) {
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, body.length);
+                exchange.sendResponseHeaders(200, 0); // Content-Length 없는 chunked 응답으로 검증한다.
                 exchange.getResponseBody().write(body);
             }
         });
@@ -64,6 +65,7 @@ class NeisClientTests {
     /** 각 테스트가 끝나면 서버를 종료하고 사용하던 포트를 반환한다. */
     @AfterEach
     void stopServer() {
+        clients.forEach(NeisClient::close);
         server.stop(0);
     }
 
@@ -123,6 +125,38 @@ class NeisClientTests {
         assertThat(requests).hasSize(1);
     }
 
+    @Test
+    void onlyExplicitLoopbackDevelopmentCanUseHttp() {
+        var mapper = JsonMapper.builder().build();
+        for (String url : List.of("http://open.neis.go.kr", "http://127.0.0.1")) {
+            assertThrows(IllegalArgumentException.class, () -> new NeisClient(mapper, budget, url, "",
+                    Duration.ofSeconds(1), Duration.ofSeconds(2), 1, false));
+        }
+        assertThrows(IllegalArgumentException.class, () -> new NeisClient(mapper, budget, "http://example.org", "",
+                Duration.ofSeconds(1), Duration.ofSeconds(2), 1, true));
+        new NeisClient(mapper, budget, "https://open.neis.go.kr", "", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, false).close();
+    }
+
+    @Test
+    void appliesThePageByteLimitToChunkedResponses() {
+        String empty = "{\"RESULT\":{\"CODE\":\"INFO-200\"}}";
+        String boundary = empty + " ".repeat(512 * 1024 - empty.length());
+        responses.add(boundary);
+        responses.add(boundary + " ");
+        var neis = client("");
+        assertThat(neis.fetchMeals("J10", "7530174", DAY)).isEmpty();
+        assertThat(assertThrows(ResponseStatusException.class, () -> neis.fetchMeals("J10", "7530174", DAY))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    }
+
+    @Test
+    void limitsDailyMealTotalsBeforeFollowingPages() {
+        responses.add(page("mealServiceDietInfo", 4, LUNCH));
+        assertThat(assertThrows(ResponseStatusException.class, () -> client("test").fetchMeals("J10", "7530174", DAY))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+        assertThat(requests).hasSize(1);
+    }
+
     /**
      * 테스트 서버에 학교 또는 급식 정보를 요청할 클라이언트를 만든다.
      *
@@ -131,8 +165,10 @@ class NeisClientTests {
      */
     private NeisClient client(String key) {
         String origin = "http://127.0.0.1:" + server.getAddress().getPort();
-        return new NeisClient(RestClient.builder(), JsonMapper.builder().build(), origin, key,
-                Duration.ofSeconds(1), Duration.ofSeconds(2), 1);
+        var client = new NeisClient(JsonMapper.builder().build(), budget, origin, key,
+                Duration.ofSeconds(1), Duration.ofSeconds(2), 1, true);
+        clients.add(client);
+        return client;
     }
 
     /**

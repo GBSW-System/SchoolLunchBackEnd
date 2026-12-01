@@ -1,4 +1,5 @@
 server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8081}
 
 slbe:
@@ -30,3 +31,7 @@ neis:
   connect-timeout: ${NEIS_CONNECT_TIMEOUT:3s}
   read-timeout: ${NEIS_READ_TIMEOUT:8s}
   page-size: ${NEIS_PAGE_SIZE:100}
+
+sbe:
+  core:
+    allow-loopback-http: ${SBE_ALLOW_LOOPBACK_HTTP:false}

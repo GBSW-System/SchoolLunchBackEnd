@@ -1,3 +1,7 @@
+buildscript {
+    configurations.classpath { resolutionStrategy.force("org.apache.commons:commons-lang3:3.21.0") }
+}
+
 plugins {
     java
     id("org.springframework.boot") version "4.2.0"
@@ -22,7 +26,6 @@ dependencies {
     implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.1.0")
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
-    implementation("org.springframework.boot:spring-boot-starter-restclient")
     implementation("org.springframework.boot:spring-boot-starter-security")
     developmentOnly("org.springframework.boot:spring-boot-docker-compose")
     runtimeOnly("org.postgresql:postgresql")
