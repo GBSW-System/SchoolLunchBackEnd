@@ -38,3 +38,6 @@ out/
 
 # Local core service credentials
 /.env
+
+.swarm
+.claude-flow
