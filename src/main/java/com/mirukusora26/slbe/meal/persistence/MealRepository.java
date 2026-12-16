@@ -106,14 +106,6 @@ public class MealRepository {
                 row.getString("education_office_code"), row.getString("school_code"));
     }
 
-    /** 최근 게시 여부를 확인한 날짜는 만료 전까지 저장된 결과를 사용한다. */
-    public boolean isFresh(long schoolId, LocalDate date) {
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM meal_fetch_state WHERE school_id = ? AND meal_date = ?
-                        AND owner IS NULL AND expires_at > clock_timestamp())
-                """, Boolean.class, schoolId, date));
-    }
-
     /** 다른 인스턴스와 수집권을 조정하되 원격 응답을 기다리는 동안에는 DB 잠금을 보유하지 않는다. */
     @Transactional
     public boolean claimFetch(long schoolId, LocalDate date, UUID owner) {
@@ -151,45 +143,45 @@ public class MealRepository {
     }
 
     /**
-     * 한 학교의 하루 식단을 조식·중식·석식 순으로 읽고 각 끼니의 메뉴를 원래 순서대로 묶는다.
-     *
-     * @param schoolId SLBE 내부 학교 ID
-     * @param date 조회할 급식 날짜
-     * @return 끼니별 메뉴와 열량 목록. 저장된 끼니가 없으면 빈 목록이다.
+     * 한 번의 조회로 캐시 유효성과 같은 시점의 메뉴를 읽는다.
+     * Optional.empty()는 수집이 필요하고, 빈 목록은 확인했지만 게시된 메뉴가 없다는 뜻이다.
+     * 과거 날짜의 저장된 끼니는 나이스 코드나 갱신 시각이 없어도 사용할 수 있다.
      */
-    public List<Meal> mealsOn(long schoolId, LocalDate date) {
-        /**
-         * 조인 결과에서 같은 끼니에 속한 메뉴를 모을 때 쓰는 키다.
-         *
-         * @param type 조식·중식·석식을 구분하는 값
-         * @param calories 해당 끼니의 1인분 열량(kcal)
-         */
-        record Header(String type, BigDecimal calories) {}
-        // SQL에서 정렬한 끼니 순서가 최종 응답에서도 유지되도록 삽입 순서대로 묶는다.
-        Map<Header, List<MealItem>> menus = new LinkedHashMap<>();
-        jdbc.query("""
+    public Optional<List<Meal>> cachedMeals(long schoolId, LocalDate date, boolean useStoredMeals) {
+        return jdbc.query("""
                 SELECT m.meal_type, m.calories_kcal, i.dish_name, i.allergen_codes
-                FROM meals AS m
-                LEFT JOIN meal_items AS i ON i.meal_id = m.id
-                WHERE m.school_id = ? AND m.meal_date = ?
+                FROM (VALUES (?::bigint, ?::date)) AS day(school_id, meal_date)
+                LEFT JOIN meals m ON m.school_id = day.school_id AND m.meal_date = day.meal_date
+                LEFT JOIN meal_items i ON i.meal_id = m.id
+                WHERE (? AND m.id IS NOT NULL) OR EXISTS (
+                    SELECT 1 FROM meal_fetch_state f JOIN schools s ON s.id = f.school_id
+                    WHERE f.school_id = day.school_id AND f.meal_date = day.meal_date
+                        AND f.owner IS NULL AND f.expires_at > statement_timestamp()
+                        AND s.education_office_code IS NOT NULL AND s.school_code IS NOT NULL)
                 ORDER BY CASE m.meal_type WHEN 'BREAKFAST' THEN 1 WHEN 'LUNCH' THEN 2 ELSE 3 END, i.position
-                """, row -> {
-            var header = new Header(row.getString("meal_type"), row.getBigDecimal("calories_kcal"));
-            List<MealItem> items = menus.computeIfAbsent(header, ignored -> new ArrayList<>());
-            String dishName = row.getString("dish_name");
-            // LEFT JOIN으로 가져온 끼니에 메뉴가 없으면 메뉴 목록만 비워 둔다.
-            if (dishName != null) {
-                var codes = row.getArray("allergen_codes");
-                try {
-                    items.add(new MealItem(dishName,
-                            Arrays.stream((Number[]) codes.getArray()).map(Number::intValue).toList()));
-                } finally {
-                    codes.free();
+                """, rows -> {
+            if (!rows.next()) return Optional.empty();
+            if (rows.getString("meal_type") == null) return Optional.of(List.of());
+
+            record Header(String type, BigDecimal calories) {}
+            Map<Header, List<MealItem>> menus = new LinkedHashMap<>();
+            do {
+                var header = new Header(rows.getString("meal_type"), rows.getBigDecimal("calories_kcal"));
+                List<MealItem> items = menus.computeIfAbsent(header, ignored -> new ArrayList<>());
+                String dishName = rows.getString("dish_name");
+                if (dishName != null) {
+                    var codes = rows.getArray("allergen_codes");
+                    try {
+                        items.add(new MealItem(dishName,
+                                Arrays.stream((Number[]) codes.getArray()).map(Number::intValue).toList()));
+                    } finally {
+                        codes.free();
+                    }
                 }
-            }
-        }, schoolId, date);
-        return menus.entrySet().stream().map(entry -> new Meal(entry.getKey().type(),
-                entry.getKey().calories(), List.copyOf(entry.getValue()))).toList();
+            } while (rows.next());
+            return Optional.of(menus.entrySet().stream().map(entry -> new Meal(entry.getKey().type(),
+                    entry.getKey().calories(), List.copyOf(entry.getValue()))).toList());
+        }, schoolId, date, useStoredMeals);
     }
 
     /**
