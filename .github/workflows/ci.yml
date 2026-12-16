@@ -1,0 +1,80 @@
+name: SLBE CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: slbe_test
+          POSTGRES_USER: slbe_test
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U slbe_test -d slbe_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      SPRING_DOCKER_COMPOSE_ENABLED: 'false'
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/slbe_test
+      SPRING_DATASOURCE_USERNAME: slbe_test
+      SPRING_DATASOURCE_PASSWORD: ci-only
+      SLBE_TEST_PG_PORT: '5432'
+      SLBE_TEST_PG_PASSWORD: ci-only
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Resolve the pinned Starter without a sibling checkout
+        env:
+          MAVEN_MIRROR: ${{ vars.SBE_STARTER_REPOSITORY }}
+        run: |
+          if [[ -n "$MAVEN_MIRROR" ]]; then
+            [[ "$MAVEN_MIRROR" =~ ^https://[^/@[:space:]]+(/[^[:space:]]*)?$ ]] || exit 1
+            echo "ORG_GRADLE_PROJECT_sbeStarterRepository=$MAVEN_MIRROR" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          version=$(sed -n 's/.*:sbe-spring-boot-starter:\([0-9.]*\)").*/\1/p' build.gradle.kts)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          cd "$RUNNER_TEMP"
+          base="https://github.com/GBSW-System/SubBackEndStarter/releases/download/v$version"
+          archive="sbe-starter-$version.zip"
+          for file in "$archive" SHA256SUMS; do
+            curl --fail --location --retry 3 "$base/$file" -o "$file" || {
+              echo "::error::Publish Starter v$version or configure SBE_STARTER_REPOSITORY with a staging Maven URL."
+              exit 1
+            }
+          done
+          sha256sum "$archive" | diff - SHA256SUMS
+          unzip -q "$archive" -d starter
+          echo "ORG_GRADLE_PROJECT_sbeStarterRepository=$RUNNER_TEMP/starter" >> "$GITHUB_ENV"
+      - name: Test against PostgreSQL and build the application
+        run: |
+          echo 'allprojects { plugins.withId("java") { configurations.runtimeClasspath.resolutionStrategy.activateDependencyLocking() } }' > "$RUNNER_TEMP/runtime.gradle"
+          ./gradlew --no-daemon -I "$RUNNER_TEMP/runtime.gradle" --write-locks dependencies --configuration runtimeClasspath test bootJar
+      - name: Verify generated OpenAPI contract and PR compatibility
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: python3 ci/check_openapi.py --base "$BASE_SHA"
+      - name: Check resolved dependencies against OSV
+        run: |
+          curl --fail --location --retry 3 https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$RUNNER_TEMP/osv"
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $RUNNER_TEMP/osv" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/osv"
+          "$RUNNER_TEMP/osv" scan source --offline --download-offline-databases -L gradle.lockfile

@@ -93,17 +93,14 @@ public class MealService {
      */
     public List<Meal> getMeals(long schoolId, LocalDate date) {
         boolean historical = date.isBefore(LocalDate.now(ZoneId.of("Asia/Seoul")));
-        if (historical) {
-            var saved = repository.mealsOn(schoolId, date);
-            if (!saved.isEmpty()) return saved;
-        }
+        var saved = repository.cachedMeals(schoolId, date, historical);
+        if (saved.isPresent()) return saved.get();
         School school = repository.schoolById(schoolId).orElseThrow(() ->
                 new ResponseStatusException(HttpStatus.NOT_FOUND, "등록되지 않은 학교입니다."));
         if (school.educationOfficeCode() == null || school.schoolCode() == null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "이 학교에 나이스 코드가 등록되지 않았습니다.");
         }
 
-        if (repository.isFresh(schoolId, date)) return repository.mealsOn(schoolId, date);
         var key = new MealDate(schoolId, date);
         var result = new CompletableFuture<List<Meal>>();
         CompletableFuture<List<Meal>> existing;
@@ -147,17 +144,19 @@ public class MealService {
         UUID owner = UUID.randomUUID();
         long started = System.nanoTime();
         while (System.nanoTime() - started < Duration.ofSeconds(16).toNanos()) {
-            if (repository.isFresh(schoolId, date)) return repository.mealsOn(schoolId, date);
             if (repository.claimFetch(schoolId, date, owner)) {
                 try {
                     List<FetchedMeal> fetched = neis.fetchMeals(school.educationOfficeCode(), school.schoolCode(), date);
                     if (repository.finishFetch(schoolId, date, owner, fetched)) {
-                        return fetched.isEmpty() ? List.of() : repository.mealsOn(schoolId, date);
+                        return fetched.isEmpty() ? List.of() : repository.cachedMeals(schoolId, date, true).orElseGet(List::of);
                     }
                 } finally {
                     repository.releaseFetch(schoolId, date, owner);
                 }
             }
+            // 수집권은 만료된 행만 갱신한다. 확보하지 못했으면 다른 인스턴스가 게시한 결과를 확인한다.
+            var published = repository.cachedMeals(schoolId, date, false);
+            if (published.isPresent()) return published.get();
             // 다른 수집자의 완료를 기다릴 때는 DB 연결을 보유하지 않는다.
             try {
                 Thread.sleep(200);

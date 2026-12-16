@@ -20,10 +20,21 @@ java {
 
 repositories {
     mavenCentral()
+    providers.gradleProperty("sbeStarterRepository").orNull?.let { location ->
+        exclusiveContent {
+            forRepository {
+                maven {
+                    name = "sbeStarter"
+                    url = uri(location)
+                }
+            }
+            filter { includeModule("com.mirukusora26.sbe", "sbe-spring-boot-starter") }
+        }
+    }
 }
 
 dependencies {
-    implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.1.0")
+    implementation("com.mirukusora26.sbe:sbe-spring-boot-starter:0.3.0")
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation("org.springframework.boot:spring-boot-starter-security")

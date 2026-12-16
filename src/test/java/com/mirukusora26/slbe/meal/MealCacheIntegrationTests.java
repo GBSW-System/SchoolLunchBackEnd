@@ -19,6 +19,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.verifyNoInteractions;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import static org.mockito.Mockito.times;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -135,6 +139,30 @@ class MealCacheIntegrationTests {
             }
         }
         verify(neis).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
+    }
+
+    @Test
+    void servesArchivedMenusForLegacySchoolsAndRequiresCodesForNewDates() {
+        long schoolId = jdbc.queryForObject("INSERT INTO schools (name, location) VALUES (?, ?) RETURNING id",
+                Long.class, fixture.name(), fixture.location());
+        try {
+            var archive = LocalDate.of(2000, 1, 1);
+            var future = LocalDate.now().plusDays(10);
+            jdbc.update("INSERT INTO meals (school_id, meal_date) VALUES (?, ?), (?, ?)",
+                    schoolId, archive, schoolId, future);
+            jdbc.update("""
+                    INSERT INTO meal_fetch_state (school_id, meal_date, expires_at)
+                    VALUES (?, ?, clock_timestamp() + interval '15 minutes')
+                    """, schoolId, future);
+            assertThat(service.getMeals(schoolId, archive)).containsExactly(new Meal("LUNCH", null, List.of()));
+            assertThatThrownBy(() -> service.getMeals(schoolId, future))
+                    .isInstanceOfSatisfying(ResponseStatusException.class,
+                            error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.CONFLICT));
+            verifyNoInteractions(neis);
+        } finally {
+            jdbc.update("DELETE FROM meals WHERE school_id = ?", schoolId);
+            jdbc.update("DELETE FROM schools WHERE id = ?", schoolId);
+        }
     }
 
     @Test
