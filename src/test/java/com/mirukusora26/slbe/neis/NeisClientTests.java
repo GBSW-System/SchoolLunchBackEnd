@@ -93,7 +93,9 @@ class NeisClientTests {
     void onlyNoDataMeansEmpty() {
         responses.add("{\"RESULT\":{\"CODE\":\"INFO-200\"}}");
         assertThat(client("").fetchMeals("J10", "7530174", DAY)).isEmpty();
+        String conflictingResult = "{\"RESULT\":{\"CODE\":\"INFO-200\"}," + page("mealServiceDietInfo", 1, LUNCH).substring(1);
         for (String invalid : List.of("{\"RESULT\":{\"CODE\":\"ERROR-290\"}}", "garbage", "{}",
+                conflictingResult,
                 page("mealServiceDietInfo", 1, LUNCH.replace("20260406", "20260407")),
                 page("mealServiceDietInfo", 2, LUNCH + "," + LUNCH))) {
             responses.add(invalid);

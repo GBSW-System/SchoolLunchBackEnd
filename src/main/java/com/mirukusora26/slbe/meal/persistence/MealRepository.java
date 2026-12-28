@@ -127,14 +127,18 @@ public class MealRepository {
         jdbc.update("DELETE FROM meal_fetch_state WHERE school_id = ? AND meal_date = ? AND owner = ?", schoolId, date, owner);
     }
 
-    /** 수집 소유자를 다시 확인하고 하루치 식단 또는 2분간의 미게시 표시를 원자적으로 저장한다. */
+    /** 수집 소유자를 확인한 뒤 식단과 캐시 만료 시각을 함께 저장한다. */
     @Transactional
     public boolean finishFetch(long schoolId, LocalDate date, UUID owner, List<FetchedMeal> fetched) {
         int owned = jdbc.update("""
                 UPDATE meal_fetch_state SET owner = NULL, expires_at = clock_timestamp()
-                    + CASE WHEN ? THEN interval '2 minutes' ELSE interval '15 minutes' END
+                    + CASE
+                        WHEN ? THEN interval '15 minutes'
+                        WHEN EXTRACT(ISODOW FROM meal_date) IN (6, 7) THEN interval '6 hours'
+                        ELSE interval '2 minutes'
+                    END
                 WHERE school_id = ? AND meal_date = ? AND owner = ? AND expires_at > clock_timestamp()
-                """, fetched.isEmpty(), schoolId, date, owner);
+                """, !fetched.isEmpty(), schoolId, date, owner);
         if (owned == 0) return false;
         // 한 날짜의 식단과 알레르기 목록을 같은 트랜잭션에서 교체한다.
         jdbc.update("DELETE FROM meals WHERE school_id = ? AND meal_date = ?", schoolId, date);
