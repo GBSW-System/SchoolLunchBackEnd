@@ -8,7 +8,9 @@ import com.mirukusora26.slbe.neis.NeisClient;
 import com.mirukusora26.slbe.neis.SchoolInfo;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
@@ -79,7 +81,9 @@ class MealCacheIntegrationTests {
         // 이름으로 등록한 뒤 같은 학교를 코드로 등록해도 기존 학교 ID가 유지되어야 한다.
         School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
         assertThat(service.register(48L, null, fixture.educationOfficeCode(), fixture.schoolCode())).isEqualTo(school);
+        var started = databaseNow();
         assertThat(service.getMeals(school.id(), date)).isEmpty();
+        assertCacheLifetime(school.id(), date, started, Duration.ofMinutes(2));
 
         assertThat(service.getMeals(school.id(), date)).isEmpty();
         verify(neis, times(1)).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
@@ -99,6 +103,71 @@ class MealCacheIntegrationTests {
                 """, String.class, school.id(), date)).isEqualTo("2");
     }
 
+    /** 토요일의 미게시 결과를 6시간 동안 재사용하고, 만료 뒤 새로 게시된 중식을 읽는다. */
+    @Test
+    void weekendEmptyResultExpiresAfterSixHoursAndPicksUpPublishedLunch() {
+        var saturday = LocalDate.of(2026, 4, 4);
+        when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
+        School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
+        var items = List.of(new MealItem("비빔밥", List.of(5)));
+        var lunch = new FetchedMeal("LUNCH", null, items, "{}");
+        when(neis.fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), saturday))
+                .thenReturn(List.of())
+                .thenReturn(List.of(lunch));
+
+        var started = databaseNow();
+        assertThat(service.getMeals(school.id(), saturday)).isEmpty();
+        assertCacheLifetime(school.id(), saturday, started, Duration.ofHours(6));
+        // 만료 시각을 당겨 5시간 59분 경과와 6시간 만료를 차례로 재현한다.
+        jdbc.update("""
+                UPDATE meal_fetch_state SET expires_at = expires_at - interval '5 hours 59 minutes'
+                WHERE school_id = ? AND meal_date = ?
+                """, school.id(), saturday);
+        assertThat(service.getMeals(school.id(), saturday)).isEmpty();
+        verify(neis).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), saturday);
+
+        jdbc.update("""
+                UPDATE meal_fetch_state SET expires_at = expires_at - interval '1 minute'
+                WHERE school_id = ? AND meal_date = ?
+                """, school.id(), saturday);
+        var refreshed = databaseNow();
+        assertThat(service.getMeals(school.id(), saturday)).containsExactly(new Meal("LUNCH", null, items));
+        assertCacheLifetime(school.id(), saturday, refreshed, Duration.ofMinutes(15));
+        verify(neis, times(2)).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), saturday);
+    }
+
+    /** 일시적인 나이스 오류로 수집이 중단되면 같은 날짜를 즉시 다시 조회할 수 있어야 한다. */
+    @Test
+    void weekendFailureReleasesTheClaimAndAllowsImmediateRetry() {
+        var sunday = LocalDate.of(2026, 4, 5);
+        when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
+        School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
+        var items = List.of(new MealItem("주먹밥", List.of()));
+        when(neis.fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), sunday))
+                .thenThrow(new ResponseStatusException(HttpStatus.BAD_GATEWAY))
+                .thenReturn(List.of(new FetchedMeal("LUNCH", null, items, "{}")));
+        assertThatThrownBy(() -> service.getMeals(school.id(), sunday))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM meal_fetch_state WHERE school_id = ? AND meal_date = ?",
+                Integer.class, school.id(), sunday)).isZero();
+        assertThat(service.getMeals(school.id(), sunday)).containsExactly(new Meal("LUNCH", null, items));
+        verify(neis, times(2)).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), sunday);
+    }
+
+    /** 캐시 만료 시각을 기록하는 PostgreSQL 서버의 시계를 사용한다. */
+    private OffsetDateTime databaseNow() {
+        return jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
+    }
+
+    /** 만료 시각에서 기대 수명을 뺀 값이 실제 수집 구간 안에 드는지 검사한다. */
+    private void assertCacheLifetime(long schoolId, LocalDate date, OffsetDateTime started, Duration lifetime) {
+        var expires = jdbc.queryForObject("""
+                SELECT expires_at FROM meal_fetch_state WHERE school_id = ? AND meal_date = ? AND owner IS NULL
+                """, OffsetDateTime.class, schoolId, date);
+        assertThat(expires.minus(lifetime)).isBetween(started, databaseNow());
+    }
+
     @Test
     void recordsOnlyCommittedSchoolChangesWithTheDelegatedActor() {
         when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
@@ -114,7 +183,7 @@ class MealCacheIntegrationTests {
 
     @Test
     void concurrentRequestsShareTheFetchWithoutAnOpenDatabaseTransaction() throws Exception {
-        LocalDate date = LocalDate.now().plusDays(5);
+        LocalDate date = LocalDate.of(2026, 4, 5); // 일요일
         when(neis.findSchools(fixture.name(), fixture.educationOfficeCode(), null)).thenReturn(List.of(fixture));
         School school = service.register(23L, fixture.name(), fixture.educationOfficeCode(), null);
         var entered = new CountDownLatch(1);
@@ -125,6 +194,7 @@ class MealCacheIntegrationTests {
             assertThat(complete.await(5, TimeUnit.SECONDS)).isTrue();
             return List.of();
         });
+        var started = databaseNow();
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var first = executor.submit(() -> service.getMeals(school.id(), date));
             try {
@@ -139,6 +209,7 @@ class MealCacheIntegrationTests {
             }
         }
         verify(neis).fetchMeals(fixture.educationOfficeCode(), fixture.schoolCode(), date);
+        assertCacheLifetime(school.id(), date, started, Duration.ofHours(6));
     }
 
     @Test

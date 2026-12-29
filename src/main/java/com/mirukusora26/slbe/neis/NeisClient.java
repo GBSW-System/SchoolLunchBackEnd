@@ -225,7 +225,11 @@ public class NeisClient {
             if (response == null || !response.isObject()) throw invalidResponse();
             if (response.has("RESULT")) {
                 // 첫 페이지의 INFO-200은 검색 결과가 없다는 뜻이다. 이후 페이지에서 오면 전체 건수와 맞지 않는다.
-                if (index == 1 && "INFO-200".equals(response.path("RESULT").path("CODE").stringValue(""))) return List.of();
+                // 데이터가 함께 온 모순된 응답은 빈 결과로 저장하지 않는다.
+                if (index == 1 && !response.has(dataset)
+                        && "INFO-200".equals(response.path("RESULT").path("CODE").stringValue(""))) {
+                    return List.of();
+                }
                 throw invalidResponse();
             }
             JsonNode data = response.path(dataset);
